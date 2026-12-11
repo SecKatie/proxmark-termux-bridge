@@ -1,0 +1,78 @@
+#!/system/bin/sh
+# pm3-usb - start the Proxmark3 USB->TCP bridge for Termux (no root).
+#
+# The bridge daemonizes itself, claims the Proxmark3's CDC interface via
+# the usbfs fd that termux-usb hands over, and listens on 127.0.0.1.
+# Connect to it with a proxmark3 client:
+#
+#   proxmark3 -p tcp:127.0.0.1:<port>
+#
+# This script is normally used through the `proxmark` wrapper, which
+# starts the bridge, runs the client, and stops the bridge afterwards.
+
+# Locate ourselves (installed next to pm3-bridge), with a fallback.
+SELF=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)
+BIN="$SELF/pm3-bridge"
+if [ ! -x "$BIN" ]; then
+    BIN="${PREFIX:-/data/data/com.termux/files/usr}/bin/pm3-bridge"
+fi
+
+DIR="${PM3_BRIDGE_DIR:-${HOME:-/data/data/com.termux/files/home}/.pm3-bridge}"
+PORT="${PM3_BRIDGE_PORT:-51935}"
+
+mkdir -p "$DIR" 2>/dev/null
+
+# stop a previous instance, if any
+if [ -f "$DIR/pid" ]; then
+    oldpid=$(cat "$DIR/pid" 2>/dev/null)
+    if [ -n "$oldpid" ]; then
+        kill "$oldpid" 2>/dev/null
+        sleep 0.3
+    fi
+fi
+rm -f "$DIR/ready" "$DIR/pid" "$DIR/log"
+
+# find the attached USB device (require exactly one for now)
+devs=$(termux-usb -l 2>/dev/null | tr -d '[]" ' | tr ',' '\n' | grep -v '^$')
+if [ -z "$devs" ]; then
+    echo "error: no USB device found - is the Proxmark3 plugged in?" >&2
+    exit 1
+fi
+count=$(echo "$devs" | grep -c .)
+if [ "$count" -gt 1 ]; then
+    echo "error: $count USB devices attached; connect only the Proxmark3" >&2
+    exit 1
+fi
+dev=$(echo "$devs" | head -1)
+
+# launch the bridge (it daemonizes; termux-usb returns once it hands over).
+# note: termux-usb passes only the fd to the command, so the port travels
+# via the environment (which termux-usb preserves).
+PM3_BRIDGE_DIR="$DIR" PM3_BRIDGE_PORT="$PORT" termux-usb -r -e "$BIN" "$dev" >/dev/null 2>&1
+
+# wait for the ready marker (max ~8s)
+i=0
+while [ "$i" -lt 80 ]; do
+    if [ -s "$DIR/ready" ]; then
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+
+if [ ! -s "$DIR/ready" ]; then
+    echo "error: bridge failed to start - last log lines:" >&2
+    tail -5 "$DIR/log" >&2 2>/dev/null
+    exit 1
+fi
+
+port=$(cat "$DIR/ready")
+echo "Proxmark3 USB bridge listening on 127.0.0.1:$port"
+echo
+echo "Connect with a proxmark3 client:"
+echo "  proxmark3 -p tcp:127.0.0.1:$port"
+echo
+echo "The bridge keeps running after the client exits (it accepts reconnections)."
+echo "Stop it with: pm3-usb-stop    Log: $DIR/log"
+echo "Note: if Android kills Termux in the background, rerun pm3-usb."
+echo "      (termux-wake-lock helps)"

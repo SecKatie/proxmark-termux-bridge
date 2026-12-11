@@ -1,0 +1,52 @@
+#!/system/bin/sh
+# proxmark - one-shot Proxmark3 session.
+#
+# Starts the USB bridge, runs the proxmark3 client against it, and stops
+# the bridge automatically when the client exits (normally, on Ctrl+C, or
+# when the terminal goes away).
+#
+# Any arguments are passed through to proxmark3, e.g.:
+#   proxmark                     interactive session
+#   proxmark -c "hw version"    single command
+#   proxmark -s myscript.cmd    run a command script
+
+# Locate the sibling helper scripts (installed together), with a fallback.
+SELF=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)
+BIN_DIR="${PREFIX:-/data/data/com.termux/files/usr}/bin"
+PM3USB="$SELF/pm3-usb"
+PM3USBSTOP="$SELF/pm3-usb-stop"
+[ -x "$PM3USB" ] || PM3USB="$BIN_DIR/pm3-usb"
+[ -x "$PM3USBSTOP" ] || PM3USBSTOP="$BIN_DIR/pm3-usb-stop"
+
+DIR="${PM3_BRIDGE_DIR:-${HOME:-/data/data/com.termux/files/home}/.pm3-bridge}"
+
+cleanup() {
+    "$PM3USBSTOP" >/dev/null 2>&1
+}
+# Ctrl+C / termination / terminal close: let the client die first (it gets
+# the signal too, same process group), then clean up the bridge.
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
+
+# (Re)start the bridge with a fresh USB fd.
+out=$("$PM3USB" 2>&1) || {
+    echo "$out" >&2
+    exit 1
+}
+
+port=$(cat "$DIR/ready" 2>/dev/null)
+if [ -z "$port" ]; then
+    echo "error: bridge did not become ready" >&2
+    echo "$out" >&2
+    exit 1
+fi
+
+echo "Proxmark3 bridge on 127.0.0.1:$port - stops automatically when you exit."
+echo
+
+proxmark3 -p "tcp:127.0.0.1:$port" "$@"
+rc=$?
+
+cleanup
+exit $rc
