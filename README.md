@@ -48,8 +48,16 @@ make
 make install              # -> $PREFIX/bin/{pm3-bridge,pm3-usb,pm3-usb-stop,proxmark}
 ```
 
-You also need a pm3 client built for your platform — this repo does not
-build one. The client just needs to support connecting over TCP.
+You also need a pm3 client — this repo does not build one. Any client that
+supports a `tcp:` transport works. For Termux, the upstream guide covers
+installing the package and building the client from source:
+
+<https://github.com/RfidResearchGroup/proxmark3/blob/master/doc/termux_notes.md>
+
+Make sure the client matches your device firmware: a mismatched client
+refuses to connect and reports the version discrepancy. Building the client
+from the commit reported by `hw version` (per the upstream guide) avoids
+this.
 
 ## Usage
 
