@@ -12,11 +12,7 @@
  * Termux apps cannot open it. The usbfs ioctls on the fd that termux-usb
  * passes us work without root, so we bridge USB -> loopback TCP instead.
  *
- * Build (inside Termux):
- *     clang -O2 -Wall -Wextra -o pm3-bridge pm3-bridge.c
- *
- * Usage:
- *     termux-usb -r -e pm3-bridge /dev/bus/usb/BBB/NNN [port]
+ * Build with `make`. In Termux, start it with `pm3-usb`.
  *
  * The process daemonizes itself (double fork), writes its port to
  * $PM3_BRIDGE_DIR/ready (default ~/.pm3-bridge), logs to $PM3_BRIDGE_DIR/log,
@@ -26,10 +22,14 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/usbdevice_fs.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,46 +39,6 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-
-/* ------------------------------------------------------------------ */
-/* usbfs ABI (linux/usbdevice_fs.h; verified against kernel 6.12)    */
-/* ------------------------------------------------------------------ */
-
-struct usbdevfs_ctrltransfer {
-	unsigned char  bRequestType;
-	unsigned char  bRequest;
-	unsigned short wValue;
-	unsigned short wIndex;
-	unsigned short wLength;
-	unsigned int   timeout; /* milliseconds */
-	void          *data;
-};
-
-struct usbdevfs_bulktransfer {
-	unsigned int ep;
-	unsigned int len;
-	unsigned int timeout; /* milliseconds */
-	void        *data;
-};
-
-struct usbdevfs_disconnect_claim {
-	unsigned int interface;
-	unsigned int flags;
-	char         driver[256];
-};
-
-#define USBDEVFS_CONTROL          _IOWR('U', 0,  struct usbdevfs_ctrltransfer)
-#define USBDEVFS_BULK             _IOWR('U', 2,  struct usbdevfs_bulktransfer)
-#define USBDEVFS_CLAIMINTERFACE   _IOR ('U', 15, unsigned int)
-#define USBDEVFS_CLEAR_HALT       _IOR ('U', 21, unsigned int)
-#define USBDEVFS_DISCONNECT_CLAIM _IOR ('U', 27, struct usbdevfs_disconnect_claim)
-
-/* The structs must match the kernel layout exactly (the ioctl numbers
- * encode their sizes). ctrltransfer/bulktransfer put the pointer at
- * offset 16 due to 8-byte alignment of void*. */
-_Static_assert(sizeof(struct usbdevfs_ctrltransfer) == 24, "ctrltransfer ABI");
-_Static_assert(sizeof(struct usbdevfs_bulktransfer) == 24, "bulktransfer ABI");
-_Static_assert(sizeof(struct usbdevfs_disconnect_claim) == 264, "disconnect_claim ABI");
 
 /* ------------------------------------------------------------------ */
 /* configuration                                                      */
@@ -98,12 +58,13 @@ static char ready_path[640];
 static char pid_path[640];
 static char log_path[640];
 
-static volatile int fatal = 0;
-static const char *fatal_msg = "";
+struct cdc_data {
+	unsigned int iface;
+	unsigned int in_ep;
+	unsigned int out_ep;
+};
 
-static int g_iface = -1;
-static unsigned int g_in_ep = 0;
-static unsigned int g_out_ep = 0;
+static struct cdc_data data_iface;
 
 /* ------------------------------------------------------------------ */
 /* logging                                                           */
@@ -153,11 +114,7 @@ static void die(const char *fmt, ...)
 /* usb helpers                                                       */
 /* ------------------------------------------------------------------ */
 
-/*
- * Control transfer. We always request exactly the number of bytes we
- * expect (usbdevfs does not report short counts), so device->host
- * transfers are only used where the size is known exactly.
- */
+/* Control transfer. Returns the actual byte count or -1 on error. */
 static int ctrl_xfer(unsigned char rt, unsigned char req, unsigned short val,
                      unsigned short idx, void *data, unsigned short len)
 {
@@ -172,9 +129,7 @@ static int ctrl_xfer(unsigned char rt, unsigned char req, unsigned short val,
 	t.timeout      = CTRL_TIMEOUT_MS;
 	t.data         = data;
 
-	if (ioctl(usb_fd, USBDEVFS_CONTROL, &t) < 0)
-		return -1;
-	return 0;
+	return ioctl(usb_fd, USBDEVFS_CONTROL, &t);
 }
 
 /* Bulk transfer. Returns bytes transferred (>= 0) or -1 with errno set. */
@@ -200,76 +155,76 @@ static void clear_halt(unsigned int ep)
 	ioctl(usb_fd, USBDEVFS_CLEAR_HALT, &ep);
 }
 
-static void note_fatal_if_permanent(int err)
+static bool usb_gone(int err)
 {
-	if (err == ENODEV || err == ENOTTY || err == ESHUTDOWN || err == ENOENT) {
-		fatal = 1;
-		fatal_msg = "usb device disappeared";
-	}
+	return err == ENODEV || err == ENOTTY || err == ESHUTDOWN || err == ENOENT;
 }
 
-/*
- * Find the CDC-data interface (class 0x0a) and its bulk endpoints by
- * parsing the active configuration descriptor.
- */
-static int find_cdc_data(int *iface_out, unsigned int *in_ep_out,
-                         unsigned int *out_ep_out)
+/* Parse one complete configuration. Both bulk endpoints must belong to
+ * the same CDC-data interface and its default alternate setting (0). */
+static bool parse_cdc_data(const unsigned char *desc, size_t size,
+                           struct cdc_data *out)
 {
-	unsigned char desc[XFER_BUF];
-	static const int cfgs[] = { 1, 0, 2, 3 };
+	if (size < 9 || desc[0] != 9 || desc[1] != 0x02 ||
+	    size != (size_t)(desc[2] | (desc[3] << 8)))
+		return false;
 
-	for (size_t i = 0; i < sizeof cfgs / sizeof cfgs[0]; i++) {
-		int cfg = cfgs[i];
-		unsigned short val = (unsigned short)((cfg << 8) | 0x02);
+	bool is_data = false;
+	struct cdc_data cur = {0};
+	struct cdc_data found = {0};
+	for (size_t off = 9; off < size; ) {
+		const unsigned char *d = desc + off;
+		if (size - off < 2 || d[0] < 2 || d[0] > size - off)
+			return false;
 
-		/* first 18 bytes give us wTotalLength (offset 2..3) */
-		if (ctrl_xfer(0x80, 0x06, val, 0, desc, 18) < 0)
-			continue;
-		int total = desc[2] | (desc[3] << 8);
-		if (total < 9 || total > (int)sizeof desc)
-			continue;
-		if (total > 18) {
-			if (ctrl_xfer(0x80, 0x06, val, 0, desc, (unsigned short)total) < 0)
-				continue;
-		}
-
-		/* walk descriptors */
-		int off = 9; /* skip configuration header */
-		int cur_iface = -1;
-		int found_iface = -1;
-		while (off < total) {
-			int len  = desc[off];
-			int type = desc[off + 1];
-			if (len < 2)
-				break;
-			if (type == 0x04) { /* interface descriptor */
-				int cls = desc[off + 5];
-				cur_iface = (cls == 0x0a) ? desc[off + 2] : -1;
-			} else if (type == 0x05 && cur_iface >= 0) { /* endpoint */
-				unsigned char addr = desc[off + 2];
-				unsigned char attr = desc[off + 3];
-				if ((attr & 3) == 2) { /* bulk */
-					if (found_iface < 0)
-						found_iface = cur_iface;
-					if (addr & 0x80) {
-						if (!*in_ep_out)
-							*in_ep_out = addr;
-					} else {
-						if (!*out_ep_out)
-							*out_ep_out = addr;
-					}
-				}
+		if (d[1] == 0x04) { /* interface */
+			if (d[0] < 9)
+				return false;
+			cur = (struct cdc_data){ .iface = d[2] };
+			is_data = d[3] == 0 && d[5] == 0x0a;
+		} else if (d[1] == 0x05) { /* endpoint */
+			if (d[0] < 7)
+				return false;
+			unsigned int addr = d[2];
+			if (is_data && (d[3] & 3) == 2 && (addr & 0x0f) &&
+			    !(addr & 0x70)) {
+				if ((addr & 0x80) && !cur.in_ep)
+					cur.in_ep = addr;
+				else if (!(addr & 0x80) && !cur.out_ep)
+					cur.out_ep = addr;
+				if (cur.in_ep && cur.out_ep && !found.in_ep)
+					found = cur;
 			}
-			off += len;
 		}
-
-		if (*in_ep_out && *out_ep_out && found_iface >= 0) {
-			*iface_out = found_iface;
-			return 0;
-		}
-		/* config read fine but nothing usable: keep trying others */
+		off += d[0];
 	}
-	return -1;
+
+	if (!found.in_ep)
+		return false;
+	*out = found;
+	return true;
+}
+
+static bool find_cdc_data(unsigned int num_configs, struct cdc_data *out)
+{
+	unsigned char active;
+	if (ctrl_xfer(0x80, 0x08, 0, 0, &active, 1) != 1 || !active)
+		return false;
+
+	unsigned char desc[XFER_BUF];
+	for (unsigned int i = 0; i < num_configs; i++) {
+		unsigned short val = (unsigned short)(0x0200 | i);
+		if (ctrl_xfer(0x80, 0x06, val, 0, desc, 9) != 9 ||
+		    desc[0] != 9 || desc[1] != 0x02 || desc[5] != active)
+			continue;
+		unsigned short total = (unsigned short)(desc[2] | (desc[3] << 8));
+		if (total < 9 || total > sizeof desc ||
+		    ctrl_xfer(0x80, 0x06, val, 0, desc, total) != total ||
+		    desc[5] != active)
+			return false;
+		return parse_cdc_data(desc, total, out);
+	}
+	return false;
 }
 
 /* ------------------------------------------------------------------ */
@@ -278,20 +233,23 @@ static int find_cdc_data(int *iface_out, unsigned int *in_ep_out,
 
 struct conn {
 	int sock;
-	volatile int active;
-	int done_count; /* guarded by mtx/cv */
-	pthread_mutex_t mtx;
-	pthread_cond_t cv;
+	atomic_bool active;
+	atomic_bool device_gone;
 };
 
 static void conn_finish(struct conn *c)
 {
-	c->active = 0;
-	pthread_mutex_lock(&c->mtx);
-	c->done_count++;
-	if (c->done_count >= 2)
-		pthread_cond_broadcast(&c->cv);
-	pthread_mutex_unlock(&c->mtx);
+	atomic_store(&c->active, false);
+	/* Either worker can finish first. Wake its peer if it is blocked on TCP. */
+	shutdown(c->sock, SHUT_RDWR);
+}
+
+static void conn_usb_error(struct conn *c, const char *direction, int err)
+{
+	if (usb_gone(err))
+		atomic_store(&c->device_gone, true);
+	if (atomic_load(&c->active))
+		logmsg("bulk %s: %s", direction, strerror(err));
 }
 
 /* client -> device */
@@ -300,15 +258,17 @@ static void *out_thread(void *arg)
 	struct conn *c = arg;
 	unsigned char buf[XFER_BUF];
 
-	while (c->active) {
+	while (atomic_load(&c->active)) {
 		ssize_t n = read(c->sock, buf, sizeof buf);
+		if (n < 0 && errno == EINTR)
+			continue;
 		if (n <= 0)
 			break; /* client hung up or socket error */
 
 		int off = 0;
 		int stall_retries = 0;
-		while (off < (int)n) {
-			ssize_t rc = bulk_xfer(g_out_ep, buf + off,
+		while (off < (int)n && atomic_load(&c->active)) {
+			ssize_t rc = bulk_xfer(data_iface.out_ep, buf + off,
 			                          (unsigned int)(n - off),
 			                          OUT_TIMEOUT_MS);
 			if (rc > 0) {
@@ -319,17 +279,18 @@ static void *out_thread(void *arg)
 			if (rc == 0) {
 				/* zero-byte transfer: treat like a stall */
 				if (stall_retries++ < 3) {
-					clear_halt(g_out_ep);
+					clear_halt(data_iface.out_ep);
 					continue;
 				}
+				logmsg("bulk OUT: repeated zero-byte transfers");
 				break;
 			}
 			/* rc < 0 */
 			if (errno == EPIPE && stall_retries++ < 3) {
-				clear_halt(g_out_ep);
+				clear_halt(data_iface.out_ep);
 				continue;
 			}
-			note_fatal_if_permanent(errno);
+			conn_usb_error(c, "OUT", errno);
 			break;
 		}
 		if (off < (int)n)
@@ -348,15 +309,15 @@ static void *in_thread(void *arg)
 	int stall_retries = 0;
 	int dead = 0;
 
-	while (c->active && !dead) {
-		ssize_t rc = bulk_xfer(g_in_ep, buf, sizeof buf, IN_POLL_MS);
+	while (atomic_load(&c->active) && !dead) {
+		ssize_t rc = bulk_xfer(data_iface.in_ep, buf, sizeof buf, IN_POLL_MS);
 
 		if (rc > 0) {
 			stall_retries = 0;
 			int off = 0;
-			while (off < (int)rc) {
-				ssize_t w = write(c->sock, buf + off,
-				                   (size_t)(rc - off));
+			while (off < (int)rc && atomic_load(&c->active)) {
+				ssize_t w = send(c->sock, buf + off,
+				                 (size_t)(rc - off), MSG_NOSIGNAL);
 				if (w > 0) {
 					off += (int)w;
 					continue;
@@ -377,44 +338,42 @@ static void *in_thread(void *arg)
 			continue; /* device has not answered yet */
 		if (errno == EPIPE) {
 			if (stall_retries++ < 3) {
-				clear_halt(g_in_ep);
+				clear_halt(data_iface.in_ep);
 				continue;
 			}
 		}
-		note_fatal_if_permanent(errno);
-		dead = 1;
+		conn_usb_error(c, "IN", errno);
+		break;
 	}
 
-	if (fatal)  /* unblock the other thread so it can exit */
-		shutdown(c->sock, SHUT_RDWR); /* unblock the other thread */
 	conn_finish(c);
 	return NULL;
 }
 
-static void serve_connection(int sock)
+/* True if the USB device disappeared and the listener should exit. */
+static bool serve_connection(int sock)
 {
-	struct conn c;
-
-	c.sock = sock;
-	c.active = 1;
-	c.done_count = 0;
-	pthread_mutex_init(&c.mtx, NULL);
-	pthread_cond_init(&c.cv, NULL);
+	struct conn c = { .sock = sock };
+	atomic_init(&c.active, true);
+	atomic_init(&c.device_gone, false);
 
 	pthread_t t_out, t_in;
-	pthread_create(&t_out, NULL, out_thread, &c);
-	pthread_create(&t_in, NULL, in_thread, &c);
+	int err = pthread_create(&t_out, NULL, out_thread, &c);
+	if (err) {
+		logmsg("start TCP-to-USB worker: %s", strerror(err));
+	} else {
+		err = pthread_create(&t_in, NULL, in_thread, &c);
+		if (err) {
+			logmsg("start USB-to-TCP worker: %s", strerror(err));
+			conn_finish(&c);
+		} else {
+			pthread_join(t_in, NULL);
+		}
+		pthread_join(t_out, NULL);
+	}
 
-	pthread_mutex_lock(&c.mtx);
-	while (c.done_count < 2)
-		pthread_cond_wait(&c.cv, &c.mtx);
-	pthread_mutex_unlock(&c.mtx);
-
-	pthread_join(t_out, NULL);
-	pthread_join(t_in, NULL);
 	close(sock);
-	pthread_mutex_destroy(&c.mtx);
-	pthread_cond_destroy(&c.cv);
+	return atomic_load(&c.device_gone);
 }
 
 /* ------------------------------------------------------------------ */
@@ -499,43 +458,36 @@ int main(int argc, char **argv)
 	logmsg("pm3-bridge started (pid %d, fd %d, port %d)", getpid(),
 	       usb_fd, port);
 
-	/* identify the device (best effort, for the log) */
-	{
-		unsigned char desc[18];
-		if (ctrl_xfer(0x80, 0x06, 0x0100, 0, desc, 18) == 0)
-			logmsg("device: VID:%04x PID:%04x",
-			       (unsigned)(desc[8] | (desc[9] << 8)),
-			       (unsigned)(desc[10] | (desc[11] << 8)));
-		else
-			logmsg("warning: cannot read device descriptor: %s",
-			       strerror(errno));
-	}
+	unsigned char desc[18];
+	int n = ctrl_xfer(0x80, 0x06, 0x0100, 0, desc, sizeof desc);
+	if (n < 0)
+		die("read device descriptor: %s", strerror(errno));
+	if (n != sizeof desc || desc[0] != sizeof desc || desc[1] != 0x01)
+		die("invalid or short USB device descriptor");
+	logmsg("device: VID:%04x PID:%04x",
+	       (unsigned)(desc[8] | (desc[9] << 8)),
+	       (unsigned)(desc[10] | (desc[11] << 8)));
 
-	/* locate the CDC-data interface + bulk endpoints */
-	if (find_cdc_data(&g_iface, &g_in_ep, &g_out_ep) != 0)
-		die("no CDC-data interface with bulk endpoints found - "
+	if (!find_cdc_data(desc[17], &data_iface))
+		die("no usable CDC-data interface in the active USB configuration - "
 		    "is this a Proxmark3?");
-	logmsg("CDC-data: interface %d, bulk-in ep 0x%02x, bulk-out ep 0x%02x",
-	       g_iface, g_in_ep, g_out_ep);
+	logmsg("CDC-data: interface %u, bulk-in ep 0x%02x, bulk-out ep 0x%02x",
+	       data_iface.iface, data_iface.in_ep, data_iface.out_ep);
 
 	/* detach the kernel driver (cdc_acm) and claim the interface */
 	{
 		struct usbdevfs_disconnect_claim dc;
 		memset(&dc, 0, sizeof dc);
-		dc.interface = (unsigned)g_iface;
+		dc.interface = data_iface.iface;
 		dc.flags = 0; /* disconnect whatever is bound, then claim */
 		if (ioctl(usb_fd, USBDEVFS_DISCONNECT_CLAIM, &dc) < 0) {
 			logmsg("DISCONNECT_CLAIM failed (%s), trying CLAIMINTERFACE",
 			       strerror(errno));
-			unsigned int ifn = (unsigned)g_iface;
+			unsigned int ifn = data_iface.iface;
 			if (ioctl(usb_fd, USBDEVFS_CLAIMINTERFACE, &ifn) < 0)
-				logmsg("CLAIMINTERFACE failed too (%s); continuing",
-				       strerror(errno));
-			else
-				logmsg("interface %d claimed", g_iface);
-		} else {
-			logmsg("interface %d claimed", g_iface);
+				die("claim USB interface %u: %s", ifn, strerror(errno));
 		}
+		logmsg("interface %u claimed", data_iface.iface);
 	}
 
 	/* mimic what cdc_acm does when a port is opened (best effort) */
@@ -546,9 +498,9 @@ int main(int argc, char **argv)
 			0x00,                   /* no parity */
 			0x00,                   /* data bits: as supplied */
 		};
-		if (ctrl_xfer(0x21, 0x20, 0, (unsigned short)g_iface, coding, 7) < 0)
+		if (ctrl_xfer(0x21, 0x20, 0, data_iface.iface, coding, 7) < 0)
 			logmsg("note: SET_LINE_CODING failed: %s", strerror(errno));
-		if (ctrl_xfer(0x21, 0x22, 0x0003, (unsigned short)g_iface, NULL, 0) < 0)
+		if (ctrl_xfer(0x21, 0x22, 0x0003, data_iface.iface, NULL, 0) < 0)
 			logmsg("note: SET_CONTROL_LINE_STATE failed: %s", strerror(errno));
 	}
 
@@ -584,27 +536,27 @@ int main(int argc, char **argv)
 
 	logmsg("listening on 127.0.0.1:%d", port);
 
-	while (!fatal) {
+	bool device_gone = false;
+	int status = 0;
+	while (!device_gone) {
 		int c = accept(lsock, NULL, NULL);
 		if (c < 0) {
 			if (errno == EINTR)
 				continue;
 			logmsg("accept failed: %s", strerror(errno));
+			status = 1;
 			break;
 		}
 		int one = 1;
 		setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 		logmsg("client connected");
-		serve_connection(c);
+		device_gone = serve_connection(c);
 		logmsg("client disconnected");
 	}
 
 	close(lsock);
 	unlink(ready_path);
 	unlink(pid_path);
-	if (fatal)
-		logmsg("exiting: %s", fatal_msg);
-	else
-		logmsg("exiting");
-	return fatal ? 1 : 0;
+	logmsg(device_gone ? "exiting: usb device disappeared" : "exiting");
+	return device_gone ? 1 : status;
 }

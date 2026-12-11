@@ -25,39 +25,43 @@ connection) can then connect:
 Proxmark3 <--USB--> termux-usb fd --> pm3-bridge --> 127.0.0.1:51935 --> pm3 client
 ```
 
-No pty, no mount namespaces, no permissions anywhere in the path. Works
-from a Termux shell directly, or from inside a proot-distro container
-(loopback is shared).
+No root, pseudo-terminal, or container is needed. Android still has to
+approve USB access. Run the bridge in Termux; the client can run there or
+inside a `proot-distro` container that shares loopback.
 
 ## Components
 
 | Path                   | What it is                                              |
 |------------------------|---------------------------------------------------------|
-| `src/pm3-bridge.c`     | the bridge daemon (single-file C, ~600 lines)          |
+| `src/pm3-bridge.c`     | the bridge daemon                                    |
 | `scripts/proxmark`     | one-shot session: bridge up, client runs, bridge down |
 | `scripts/pm3-usb`      | start the bridge standalone                             |
 | `scripts/pm3-usb-stop` | stop a standalone bridge                                |
 
 ## Install
 
-The bridge is dependency-free (libc only); you just need a C compiler:
+Install the [Termux:API app](https://github.com/termux/termux-api#installation)
+from the same source as your Termux app (for example, both from F-Droid).
+Then run in Termux:
 
-```bash
-pkg install clang make    # or gcc
+```sh
+pkg install clang make git termux-api
+git clone https://github.com/SecKatie/proxmark-termux-bridge.git
+cd proxmark-termux-bridge
 make
-make install              # -> $PREFIX/bin/{pm3-bridge,pm3-usb,pm3-usb-stop,proxmark}
+make install
 ```
 
-You also need a pm3 client — this repo does not build one. Any client that
-supports a `tcp:` transport works. For Termux, the upstream guide covers
-installing the package and building the client from source:
+The `termux-api` package provides `termux-usb`. If setup fails, connect the
+Proxmark3 over USB OTG and check that `termux-usb -l` lists the device.
 
-<https://github.com/RfidResearchGroup/proxmark3/blob/master/doc/termux_notes.md>
+### Proxmark3 client
 
-Make sure the client matches your device firmware: a mismatched client
-refuses to connect and reports the version discrepancy. Building the client
-from the commit reported by `hw version` (per the upstream guide) avoids
-this.
+The client is installed separately and needs to support `tcp:` connections.
+The upstream Termux guide covers both [installing the packaged client](https://github.com/RfidResearchGroup/proxmark3/blob/master/doc/termux_notes.md#install-proxmark3-package-which-follows-tagged-releases)
+and [building the client from source](https://github.com/RfidResearchGroup/proxmark3/blob/master/doc/termux_notes.md#optional-building-proxmark3-client-from-source).
+If the client reports a capability or firmware-version mismatch, use a client
+built from the same release or commit as your device firmware.
 
 ## Usage
 
@@ -71,7 +75,7 @@ proxmark -s myscript.cmd        # command scripts
 the client exits — including on Ctrl+C or when the terminal goes away.
 (Arguments are passed through to the client.)
 
-For manual control (e.g. sharing one bridge between two clients):
+For manual control, or to run the client from a separate shell or container:
 
 ```bash
 pm3-usb                         # bridge stays up
@@ -79,7 +83,16 @@ proxmark3 -p tcp:127.0.0.1:51935   # any TCP-capable pm3 client
 pm3-usb-stop
 ```
 
-Bridge state lives in `~/.pm3-bridge/` (`log`, `pid`, `ready`).
+The bridge accepts one client at a time; clients can reconnect without
+restarting it. The listener is loopback-only but has no authentication, so
+other local apps or processes that can reach the port can connect. Stop the
+bridge when you are done.
+
+Bridge state lives in `~/.pm3-bridge/` (`log`, `pid`, `ready`). If startup
+fails after USB permission is granted, check `~/.pm3-bridge/log`.
+Set `PM3_BRIDGE_PORT` to override `51935`, or `PM3_BRIDGE_DIR` to change the
+state directory. When using a custom directory, use it for both start and
+stop.
 
 ## Notes & limitations
 
@@ -92,6 +105,11 @@ Bridge state lives in `~/.pm3-bridge/` (`log`, `pid`, `ready`).
   `termux-usb -l` lists).
 - Tested on aarch64 Android (kernel 6.12 GKI) with a PM5 (AT32F437)
   running Iceman firmware; the bridge itself is device-agnostic CDC-ACM.
+
+## Development
+
+Run `make test` on Termux or Linux. The tests cover USB descriptor parsing
+and TCP session cleanup with simulated USB errors; no Proxmark3 is needed.
 
 ## License
 
